@@ -1,7 +1,5 @@
 "use strict";
 
-const STORAGE_KEY = "power-up-portfolios-v1";
-
 const portfolioForm = document.querySelector("#portfolio-form");
 const itemForm = document.querySelector("#item-form");
 const portfolioList = document.querySelector("#portfolio-list");
@@ -11,12 +9,14 @@ const storageMessage = document.querySelector("#storage-message");
 const appMessage = document.querySelector("#app-message");
 const portfolioError = document.querySelector("#portfolio-error");
 const itemError = document.querySelector("#item-error");
+const importError = document.querySelector("#import-error");
 const newPortfolioButton = document.querySelector("#new-portfolio-button");
 const deletePortfolioButton = document.querySelector("#delete-portfolio-button");
+const importPortfolioSelect = document.querySelector("#import-portfolio");
 
 let portfolios = [];
 let selectedPortfolioId = null;
-let storageReady = true;
+let importedItem = null;
 let messageTimer;
 
 function isNonEmptyString(value) {
@@ -24,7 +24,7 @@ function isNonEmptyString(value) {
 }
 
 function isValidUrl(value) {
-  if (typeof value !== "string" || !/^https?:\/\//i.test(value)) return false;
+  if (typeof value !== "string") return false;
   try {
     const url = new URL(value);
     return (url.protocol === "http:" || url.protocol === "https:") && url.hostname.length > 0;
@@ -40,43 +40,55 @@ function isValidDate(value) {
   return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
 }
 
-function isPortfolioItem(item) {
-  return item !== null
-    && typeof item === "object"
-    && isNonEmptyString(item.id)
-    && isNonEmptyString(item.title)
-    && isNonEmptyString(item.type)
-    && isValidDate(item.date)
-    && isNonEmptyString(item.role)
-    && isNonEmptyString(item.description)
-    && Array.isArray(item.skills)
-    && item.skills.length > 0
-    && item.skills.every(isNonEmptyString)
-    && item.reflection !== null
-    && typeof item.reflection === "object"
-    && ["whatIDid", "whatILearned", "challenge", "nextStep"].every((key) => isNonEmptyString(item.reflection[key]))
-    && Array.isArray(item.evidence)
-    && item.evidence.length > 0
-    && item.evidence.every((url) => isNonEmptyString(url) && isValidUrl(url));
+function makeItemId() {
+  const suffix = window.crypto && typeof window.crypto.randomUUID === "function"
+    ? window.crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  return `item-${suffix}`;
 }
 
-function isPortfolio(portfolio) {
-  return portfolio !== null
-    && typeof portfolio === "object"
-    && isNonEmptyString(portfolio.id)
-    && isNonEmptyString(portfolio.name)
-    && isNonEmptyString(portfolio.whatIEnjoy)
-    && isNonEmptyString(portfolio.whatIveTried)
-    && isNonEmptyString(portfolio.whatImCuriousAbout)
-    && Array.isArray(portfolio.items)
-    && portfolio.items.every(isPortfolioItem);
-}
-
-function makeId(prefix) {
-  if (window.crypto && typeof window.crypto.randomUUID === "function") {
-    return `${prefix}-${window.crypto.randomUUID()}`;
+function validatePortfolioItem(item) {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return "ข้อมูลต้องเป็น JSON object";
+  const required = ["id", "title", "type", "date", "role", "description", "skills", "reflection", "evidence"];
+  if (!required.every((key) => Object.prototype.hasOwnProperty.call(item, key))) {
+    return "Portfolio Item ต้องมี Field เดิมครบทุก Field";
   }
-  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  if (![item.id, item.title, item.type, item.role, item.description].every(isNonEmptyString) || !isValidDate(item.date)) {
+    return "ตรวจสอบ id, title, type, date, role และ description ให้เป็นข้อความและวันที่ YYYY-MM-DD";
+  }
+  if (!Array.isArray(item.skills) || item.skills.length === 0 || !item.skills.every(isNonEmptyString)) {
+    return "skills ต้องเป็น string[] ที่มีทักษะอย่างน้อย 1 รายการ";
+  }
+  const reflectionFields = ["whatIDid", "whatILearned", "challenge", "nextStep"];
+  if (!item.reflection || typeof item.reflection !== "object" || Array.isArray(item.reflection)
+    || !reflectionFields.every((field) => isNonEmptyString(item.reflection[field]))) {
+    return "reflection ต้องเป็น object ที่มีข้อความครบทั้ง 4 Field";
+  }
+  if (!Array.isArray(item.evidence) || item.evidence.length === 0 || !item.evidence.every(isValidUrl)) {
+    return "evidence ต้องเป็น array ของ URL http(s) อย่างน้อย 1 รายการ";
+  }
+  if (item.challengeId !== undefined && !isNonEmptyString(item.challengeId)) return "challengeId ต้องเป็น string";
+  if (item.hostGroup !== undefined && !isNonEmptyString(item.hostGroup)) return "hostGroup ต้องเป็น string";
+  if (item.category !== undefined && !["discover", "mix", "levelup"].includes(item.category)) {
+    return "category ต้องเป็น discover, mix หรือ levelup";
+  }
+  if (item.schemaVersion !== undefined && item.schemaVersion !== "1.0") return "schemaVersion ต้องเป็น 1.0";
+  return null;
+}
+
+async function api(url, options = {}) {
+  const response = await fetch(url, {
+    ...options,
+    headers: { "Content-Type": "application/json", ...options.headers }
+  });
+  let result;
+  try {
+    result = await response.json();
+  } catch {
+    throw new Error("Server ส่งข้อมูลกลับมาในรูปแบบที่ไม่ถูกต้อง");
+  }
+  if (!response.ok) throw new Error(result.error || `Server ตอบกลับด้วยสถานะ ${response.status}`);
+  return result;
 }
 
 function showNotice(message, isError = false) {
@@ -99,35 +111,6 @@ function showFormError(element, message) {
 function clearFormError(element) {
   element.textContent = "";
   element.hidden = true;
-}
-
-function loadPortfolios() {
-  try {
-    const saved = window.localStorage.getItem(STORAGE_KEY);
-    if (saved === null) return [];
-    const parsed = JSON.parse(saved);
-    if (!Array.isArray(parsed) || !parsed.every(isPortfolio)) {
-      throw new Error("ข้อมูลที่บันทึกไว้มีรูปแบบไม่ถูกต้อง");
-    }
-    return parsed;
-  } catch (error) {
-    storageReady = false;
-    storageMessage.textContent = `ไม่สามารถอ่านข้อมูล Portfolio ได้: ${error.message} กรุณาตรวจสอบการตั้งค่า Browser ก่อนใช้งาน`;
-    storageMessage.hidden = false;
-    portfolioForm.querySelector('button[type="submit"]').disabled = true;
-    return [];
-  }
-}
-
-function persist(nextPortfolios) {
-  try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(nextPortfolios));
-    portfolios = nextPortfolios;
-    return true;
-  } catch (error) {
-    showNotice(`บันทึกข้อมูลไม่สำเร็จ: ${error.message} กรุณาตรวจสอบพื้นที่จัดเก็บของ Browser`, true);
-    return false;
-  }
 }
 
 function selectedPortfolio() {
@@ -166,6 +149,22 @@ function renderPortfolioList() {
     listItem.append(button);
     portfolioList.append(listItem);
   });
+
+  const destination = importPortfolioSelect.value;
+  importPortfolioSelect.replaceChildren();
+  portfolios.forEach((portfolio) => {
+    const option = createElement("option", "", portfolio.name);
+    option.value = portfolio.id;
+    importPortfolioSelect.append(option);
+  });
+  if (portfolios.some((portfolio) => portfolio.id === destination)) {
+    importPortfolioSelect.value = destination;
+  } else if (portfolios.some((portfolio) => portfolio.id === selectedPortfolioId)) {
+    importPortfolioSelect.value = selectedPortfolioId;
+  }
+  importPortfolioSelect.disabled = portfolios.length === 0;
+  document.querySelector("#import-item-button").disabled = portfolios.length === 0;
+  document.querySelector("#export-portfolio-button").disabled = portfolios.length === 0;
 }
 
 function appendReflection(container, label, value) {
@@ -214,6 +213,11 @@ function renderItem(item) {
     evidence.append(link);
   });
   card.append(evidence);
+
+  const metadata = ["challengeId", "hostGroup", "category", "schemaVersion"]
+    .filter((key) => item[key] !== undefined)
+    .map((key) => `${key}: ${item[key]}`);
+  if (metadata.length > 0) card.append(createElement("p", "item-meta mb-0", metadata.join(" · ")));
   return card;
 }
 
@@ -232,7 +236,6 @@ function renderSelectedPortfolio() {
   const itemsList = document.querySelector("#items-list");
   itemsList.replaceChildren(...portfolio.items.map(renderItem));
   document.querySelector("#empty-items").hidden = portfolio.items.length > 0;
-  itemForm.querySelector('button[type="submit"]').disabled = !storageReady;
 }
 
 function render() {
@@ -250,41 +253,39 @@ function clearForm(form, errorElement) {
   clearFormError(errorElement);
 }
 
-portfolioForm.addEventListener("submit", (event) => {
+portfolioForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   clearFormError(portfolioError);
-  if (!storageReady) {
-    showFormError(portfolioError, "ยังไม่สามารถใช้พื้นที่จัดเก็บได้ กรุณาแก้ไขปัญหา Browser แล้วโหลดหน้าใหม่");
-    return;
-  }
   if (!portfolioForm.reportValidity()) return;
 
   const formData = new FormData(portfolioForm);
   const portfolio = {
-    id: makeId("portfolio"),
     name: formData.get("name").trim(),
     whatIEnjoy: formData.get("whatIEnjoy").trim(),
     whatIveTried: formData.get("whatIveTried").trim(),
-    whatImCuriousAbout: formData.get("whatImCuriousAbout").trim(),
-    items: []
+    whatImCuriousAbout: formData.get("whatImCuriousAbout").trim()
   };
-  if (![portfolio.name, portfolio.whatIEnjoy, portfolio.whatIveTried, portfolio.whatImCuriousAbout].every(isNonEmptyString)) {
+  if (!Object.values(portfolio).every(isNonEmptyString)) {
     showFormError(portfolioError, "กรุณากรอกข้อมูลให้ครบทุกช่อง และอย่าเว้นว่างไว้");
     return;
   }
-  const nextPortfolios = [...portfolios, portfolio];
-  if (!persist(nextPortfolios)) return;
-  selectedPortfolioId = portfolio.id;
-  clearForm(portfolioForm, portfolioError);
-  render();
-  showNotice("สร้าง Portfolio และบันทึกข้อมูลเรียบร้อยแล้ว");
+  try {
+    const result = await api("/api/portfolios", { method: "POST", body: JSON.stringify(portfolio) });
+    portfolios.push(result.portfolio);
+    selectedPortfolioId = result.portfolio.id;
+    clearForm(portfolioForm, portfolioError);
+    render();
+    showNotice("สร้าง Portfolio และบันทึกบน Server เรียบร้อยแล้ว");
+  } catch (error) {
+    showFormError(portfolioError, `บันทึก Portfolio ไม่สำเร็จ: ${error.message}`);
+  }
 });
 
-itemForm.addEventListener("submit", (event) => {
+itemForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   clearFormError(itemError);
-  if (!storageReady) {
-    showFormError(itemError, "ยังไม่สามารถใช้พื้นที่จัดเก็บได้ กรุณาแก้ไขปัญหา Browser แล้วโหลดหน้าใหม่");
+  if (importedItem && !document.querySelector("#import-reflection-reviewed").checked) {
+    showFormError(itemError, "กรุณาตรวจและยืนยัน Reflection ก่อนบันทึก Item ที่นำเข้า");
     return;
   }
   if (!itemForm.reportValidity()) return;
@@ -292,7 +293,6 @@ itemForm.addEventListener("submit", (event) => {
   const formData = new FormData(itemForm);
   const skills = formData.get("skills").split(",").map((skill) => skill.trim()).filter(Boolean);
   const evidence = formData.get("evidence").split(/\r?\n/).map((url) => url.trim()).filter(Boolean);
-  const invalidEvidence = evidence.filter((url) => !isValidUrl(url));
   const date = formData.get("date");
   if (!isValidDate(date)) {
     showFormError(itemError, "วันที่ไม่ถูกต้อง กรุณาเลือกวันที่จริงในรูปแบบ YYYY-MM-DD");
@@ -302,17 +302,14 @@ itemForm.addEventListener("submit", (event) => {
     showFormError(itemError, "กรุณาระบุทักษะอย่างน้อย 1 รายการ");
     return;
   }
-  if (evidence.length === 0) {
-    showFormError(itemError, "กรุณาใส่ลิงก์หลักฐานอย่างน้อย 1 รายการ");
-    return;
-  }
-  if (invalidEvidence.length > 0) {
-    showFormError(itemError, `URL ไม่ถูกต้อง: ${invalidEvidence.join(", ")} กรุณาใช้ลิงก์ http:// หรือ https://`);
+  if (evidence.length === 0 || !evidence.every(isValidUrl)) {
+    showFormError(itemError, "กรุณาใส่ URL หลักฐาน http:// หรือ https:// อย่างน้อย 1 รายการ");
     return;
   }
 
   const item = {
-    id: makeId("item"),
+    ...(importedItem || {}),
+    id: importedItem ? importedItem.id : makeItemId(),
     title: formData.get("title").trim(),
     type: formData.get("type").trim(),
     date,
@@ -327,23 +324,109 @@ itemForm.addEventListener("submit", (event) => {
     },
     evidence
   };
-  if (!isPortfolioItem(item)) {
-    showFormError(itemError, "กรุณาตรวจสอบว่ากรอกข้อมูล Portfolio Item ครบถ้วนทุกช่อง");
+  const validationError = validatePortfolioItem(item);
+  if (validationError) {
+    showFormError(itemError, validationError);
     return;
   }
 
-  const portfolio = selectedPortfolio();
-  if (!portfolio) {
-    showFormError(itemError, "ไม่พบ Portfolio ที่เลือก กรุณาเลือกหรือสร้าง Portfolio ก่อน");
+  const targetPortfolioId = importedItem ? importPortfolioSelect.value : selectedPortfolioId;
+  if (!targetPortfolioId || !portfolios.some((portfolio) => portfolio.id === targetPortfolioId)) {
+    showFormError(itemError, "กรุณาเลือก Portfolio ปลายทางก่อนบันทึก");
     return;
   }
-  const nextPortfolios = portfolios.map((entry) => (
-    entry.id === portfolio.id ? { ...entry, items: [...entry.items, item] } : entry
-  ));
-  if (!persist(nextPortfolios)) return;
+  if (portfolios.some((portfolio) => portfolio.items.some((existing) => existing.id === item.id))) {
+    showFormError(itemError, "Item ID นี้มีอยู่แล้ว กรุณาตรวจสอบข้อมูล JSON");
+    return;
+  }
+
+  try {
+    const result = await api(`/api/portfolios/${encodeURIComponent(targetPortfolioId)}/items`, {
+      method: "POST",
+      body: JSON.stringify(item)
+    });
+    portfolios = portfolios.map((portfolio) => portfolio.id === result.portfolio.id ? result.portfolio : portfolio);
+    selectedPortfolioId = result.portfolio.id;
+    importedItem = null;
+    document.querySelector("#import-item-json").value = "";
+    document.querySelector("#import-success").hidden = true;
+    document.querySelector("#import-reflection-confirmation").hidden = true;
+    document.querySelector("#import-reflection-reviewed").checked = false;
+    document.querySelector("#cancel-import-button").hidden = true;
+    clearForm(itemForm, itemError);
+    render();
+    showNotice("เพิ่ม Portfolio Item และบันทึกบน Server เรียบร้อยแล้ว");
+  } catch (error) {
+    showFormError(itemError, `บันทึก Item ไม่สำเร็จ: ${error.message}`);
+  }
+});
+
+document.querySelector("#import-item-button").addEventListener("click", () => {
+  clearFormError(importError);
+  document.querySelector("#import-success").hidden = true;
+  let item;
+  try {
+    item = JSON.parse(document.querySelector("#import-item-json").value);
+  } catch {
+    showFormError(importError, "JSON ไม่ถูกต้อง กรุณาตรวจสอบวงเล็บ เครื่องหมายคำพูด และ comma");
+    return;
+  }
+  const validationError = validatePortfolioItem(item);
+  if (validationError) {
+    showFormError(importError, validationError);
+    return;
+  }
+  if (portfolios.some((portfolio) => portfolio.items.some((existing) => existing.id === item.id))) {
+    showFormError(importError, "Item ID นี้ถูกใช้ใน Portfolio แล้ว กรุณาตรวจสอบ JSON");
+    return;
+  }
+  if (portfolios.length === 0 || !importPortfolioSelect.value) {
+    showFormError(importError, "กรุณาสร้าง Portfolio ก่อนนำเข้า Item");
+    return;
+  }
+
+  importedItem = item;
+  if (portfolios.some((portfolio) => portfolio.id === selectedPortfolioId)) {
+    importPortfolioSelect.value = selectedPortfolioId;
+  }
+  const fields = {
+    title: item.title,
+    type: item.type,
+    date: item.date,
+    role: item.role,
+    description: item.description,
+    skills: item.skills.join(", "),
+    whatIDid: item.reflection.whatIDid,
+    whatILearned: item.reflection.whatILearned,
+    challenge: item.reflection.challenge,
+    nextStep: item.reflection.nextStep,
+    evidence: item.evidence.join("\n")
+  };
+  Object.entries(fields).forEach(([name, value]) => { itemForm.elements.namedItem(name).value = value; });
+  clearFormError(itemError);
+  document.querySelector("#import-success").textContent = "นำเข้าแล้ว กรุณาตรวจและปรับ Reflection ให้ตรงกับสิ่งที่คุณทำจริง แล้วกดบันทึก Item";
+  document.querySelector("#import-success").hidden = false;
+  document.querySelector("#import-reflection-confirmation").hidden = false;
+  document.querySelector("#import-reflection-reviewed").checked = false;
+  document.querySelector("#cancel-import-button").hidden = false;
+  itemForm.scrollIntoView({ behavior: "smooth", block: "start" });
+  itemForm.elements.namedItem("whatIDid").focus();
+});
+
+document.querySelector("#cancel-import-button").addEventListener("click", () => {
+  importedItem = null;
+  document.querySelector("#import-item-json").value = "";
+  document.querySelector("#import-success").hidden = true;
+  document.querySelector("#import-reflection-confirmation").hidden = true;
+  document.querySelector("#import-reflection-reviewed").checked = false;
+  document.querySelector("#cancel-import-button").hidden = true;
   clearForm(itemForm, itemError);
-  render();
-  showNotice("เพิ่ม Portfolio Item และบันทึกเรียบร้อยแล้ว");
+});
+
+["whatIDid", "whatILearned", "challenge", "nextStep"].forEach((field) => {
+  itemForm.elements.namedItem(field).addEventListener("input", () => {
+    if (importedItem) document.querySelector("#import-reflection-reviewed").checked = false;
+  });
 });
 
 newPortfolioButton.addEventListener("click", () => {
@@ -352,31 +435,67 @@ newPortfolioButton.addEventListener("click", () => {
   createPanel.scrollIntoView({ behavior: "smooth", block: "start" });
 });
 
-deletePortfolioButton.addEventListener("click", () => {
+deletePortfolioButton.addEventListener("click", async () => {
   const portfolio = selectedPortfolio();
   if (!portfolio || !window.confirm(`ต้องการลบ Portfolio "${portfolio.name}" และ Items ทั้งหมดใช่หรือไม่?`)) return;
-  const nextPortfolios = portfolios.filter((entry) => entry.id !== portfolio.id);
-  if (!persist(nextPortfolios)) return;
-  selectedPortfolioId = nextPortfolios.length > 0 ? nextPortfolios[0].id : null;
-  render();
-  showNotice("ลบ Portfolio เรียบร้อยแล้ว");
+  try {
+    const result = await api(`/api/portfolios/${encodeURIComponent(portfolio.id)}`, { method: "DELETE" });
+    portfolios = result.portfolios;
+    selectedPortfolioId = portfolios.length > 0 ? portfolios[0].id : null;
+    render();
+    showNotice("ลบ Portfolio เรียบร้อยแล้ว");
+  } catch (error) {
+    showNotice(`ลบ Portfolio ไม่สำเร็จ: ${error.message}`, true);
+  }
 });
 
-function removeItem(itemId) {
+async function removeItem(itemId) {
   const portfolio = selectedPortfolio();
   if (!portfolio) return;
   const item = portfolio.items.find((entry) => entry.id === itemId);
   if (!item || !window.confirm(`ต้องการลบ Item "${item.title}" ใช่หรือไม่?`)) return;
-  const nextPortfolios = portfolios.map((entry) => (
-    entry.id === portfolio.id
-      ? { ...entry, items: entry.items.filter((portfolioItem) => portfolioItem.id !== itemId) }
-      : entry
-  ));
-  if (!persist(nextPortfolios)) return;
-  render();
-  showNotice("ลบ Portfolio Item เรียบร้อยแล้ว");
+  try {
+    const result = await api(`/api/portfolios/${encodeURIComponent(portfolio.id)}/items/${encodeURIComponent(itemId)}`, {
+      method: "DELETE"
+    });
+    portfolios = portfolios.map((entry) => entry.id === result.portfolio.id ? result.portfolio : entry);
+    render();
+    showNotice("ลบ Portfolio Item เรียบร้อยแล้ว");
+  } catch (error) {
+    showNotice(`ลบ Portfolio Item ไม่สำเร็จ: ${error.message}`, true);
+  }
 }
 
-portfolios = loadPortfolios();
-selectedPortfolioId = portfolios.length > 0 ? portfolios[0].id : null;
-render();
+document.querySelector("#export-portfolio-button").addEventListener("click", () => {
+  const portfolio = selectedPortfolio();
+  if (!portfolio) {
+    showNotice("กรุณาเลือก Portfolio ที่ต้องการ Export", true);
+    return;
+  }
+  const blob = new Blob([`${JSON.stringify(portfolio, null, 2)}\n`], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "my-portfolio.json";
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 0);
+});
+
+async function initialize() {
+  try {
+    const result = await api("/api/portfolios");
+    portfolios = result.portfolios;
+    selectedPortfolioId = portfolios.length > 0 ? portfolios[0].id : null;
+    render();
+  } catch (error) {
+    storageMessage.textContent = `เชื่อมต่อ Server ไม่สำเร็จ: ${error.message} กรุณาเปิด Web App ผ่าน Server`;
+    storageMessage.hidden = false;
+    portfolioForm.querySelector('button[type="submit"]').disabled = true;
+    itemForm.querySelector('button[type="submit"]').disabled = true;
+    newPortfolioButton.disabled = true;
+    document.querySelector("#import-item-button").disabled = true;
+    document.querySelector("#export-portfolio-button").disabled = true;
+  }
+}
+
+initialize();

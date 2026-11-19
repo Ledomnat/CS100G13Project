@@ -1,0 +1,15 @@
+node_modules/
+data/
+.env
+.env.*
+!.env.example
+.aws/
+credentials
+credentials.*
+aws-credentials*
+*.pem
+*.key
+*.ppk
+*.p12
+*.pfx
+id_rsa*
